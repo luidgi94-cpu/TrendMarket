@@ -1,0 +1,300 @@
+//@version=6
+strategy("Methode Top-Down 3 UT : biais D/H4 > setup H1 > OB", overlay = true, initial_capital = 10000, pyramiding = 0, margin_long = 1, margin_short = 1, process_orders_on_close = true, slippage = 10, commission_type = strategy.commission.cash_per_contract, commission_value = 0.15, max_bars_back = 5000)
+
+// Methode (3 unites de temps) :
+//  1) DIRECTION (D ou H4) : le prix balaie le PDL (veille) puis la bougie reclot au-dessus -> on ne cherche que des ACHATS.
+//     Symetrique : balayage du PDH puis cloture en dessous -> VENTES seulement.
+//  2) SETUP (H1 ou M30) : la bougie precedente est balayee puis rejetee (low < low[1] et close > low[1] pour un achat).
+//  3) ENTREE (M15 a M1) : on laisse le prix casser le dernier petit sommet (achat) / creux (vente) = BOS.
+//     L'order block = la derniere bougie baissiere (achat) / haussiere (vente) avant la cassure.
+//     Entree quand le prix revient sur l'OB (ici : a la cloture de la bougie qui touche l'OB).
+//     SL juste derriere l'OB. TP1 juste avant l'extreme du mouvement. TP2 juste avant l'extreme de la bougie H1 balayee.
+//  La gestion : TP1 = fermeture partielle puis SL au break-even sur le reste.
+// Couts : spread 0,30$ A/R, slippage 10 ticks, marge 1 %. A adapter a ton courtier.
+
+g1 = "1. Direction"
+g2 = "2. Setup"
+g3 = "3. Entree (UT du graphique)"
+g4 = "Risque et sorties"
+
+biasTf   = input.string("D", "UT du biais", options = ["D", "240"], group = g1)
+needBias = input.bool(true, "Trader seulement avec un biais (sweep + reclot)", group = g1)
+setupTf  = input.string("60", "UT du setup", options = ["60", "30"], group = g2)
+useSetup = input.bool(true, "Exiger le setup (sweep + rejet de la bougie precedente)", group = g2)
+setupWin = input.int(3, "Validite du setup (nb de bougies de l'UT setup)", minval = 1, maxval = 12, group = g2)
+pivN     = input.int(2, "BOS : pivot (barres de chaque cote)", minval = 1, maxval = 6, group = g3)
+obLook   = input.int(15, "OB : recherche de la derniere bougie opposee (barres)", minval = 3, maxval = 60, group = g3)
+obMaxBars = input.int(40, "Setup arme : duree max avant la touche de l'OB (barres)", minval = 5, group = g3)
+tradeDir = input.string("Long et Short", "Directions", options = ["Long et Short", "Long seulement", "Short seulement"], group = g3)
+useKZ    = input.bool(false, "Killzone seulement (heure de Paris)", group = g3)
+kzLon    = input.session("0800-1100", "Londres", group = g3)
+kzNY     = input.session("1300-1600", "New York AM", group = g3)
+riskCash = input.float(100, "Risque par trade ($)", minval = 1, group = g4)
+slBuf    = input.float(0.2, "SL : marge derriere l'OB (x ATR)", step = 0.05, group = g4)
+minStop  = input.float(0.3, "Stop min (x ATR)", step = 0.1, group = g4)
+maxSlPips = input.float(150, "Stop max (pips) : au-dela on ignore", minval = 10, group = g4)
+pipSize  = input.float(0.1, "Taille d'un pip ($) : XAUUSD = 0,10", step = 0.01, group = g4)
+tpMode   = input.string("Structurel", "Take profits", options = ["Structurel", "Pips"], group = g4)
+tpBuf    = input.float(0.1, "Structurel : marge avant l'extreme (x ATR)", step = 0.05, group = g4)
+minTp    = input.float(0.5, "Structurel : TP1 min (x ATR)", step = 0.1, group = g4)
+minRR2   = input.float(2.0, "Structurel : RR minimum du TP2", step = 0.5, group = g4)
+tp1Pips  = input.float(100, "Mode Pips : TP1", minval = 1, group = g4)
+tp2Pips  = input.float(200, "Mode Pips : TP2", minval = 1, group = g4)
+tp1Pct   = input.float(50, "% ferme au TP1 (puis SL au BE)", minval = 1, maxval = 99, group = g4)
+
+if timeframe.in_seconds() > 900
+    runtime.error("Utiliser un timeframe <= M15 pour l'entree (M5 conseille).")
+
+atr   = ta.atr(14)
+flat  = strategy.position_size == 0
+dirL  = tradeDir != "Short seulement"
+dirS  = tradeDir != "Long seulement"
+inKZ  = not na(time(timeframe.period, kzLon, "Europe/Paris")) or not na(time(timeframe.period, kzNY, "Europe/Paris"))
+kzOK  = not useKZ or inKZ
+
+// ═══════════════ 1) BIAIS : balayage du PDH/PDL puis reclot ═══════════════
+pdH = request.security(syminfo.tickerid, biasTf, high[1], lookahead = barmerge.lookahead_on)
+pdL = request.security(syminfo.tickerid, biasTf, low[1],  lookahead = barmerge.lookahead_on)
+var bool swL = false
+var bool swH = false
+if ta.change(time(biasTf)) != 0
+    swL := false
+    swH := false
+if not na(pdL) and low < pdL
+    swL := true
+if not na(pdH) and high > pdH
+    swH := true
+bool recL = swL and close > pdL
+bool recH = swH and close < pdH
+int biasSw = recL and not recH ? 1 : recH and not recL ? -1 : 0
+bgcolor(biasSw == 1 ? color.new(color.green, 94) : biasSw == -1 ? color.new(color.red, 94) : na)
+plot(pdH, "PDH", color = color.new(color.orange, 40), style = plot.style_linebr)
+plot(pdL, "PDL", color = color.new(color.aqua, 40), style = plot.style_linebr)
+
+// ═══════════════ 2) SETUP : sweep + rejet de la bougie precedente (UT setup, non-repaint) ═══════════════
+f_setup() =>
+    bool sb = low < low[1] and close > low[1]
+    bool ss = high > high[1] and close < high[1]
+    [ta.barssince(sb)[1], ta.barssince(ss)[1], ta.valuewhen(sb, high[1], 0)[1], ta.valuewhen(ss, low[1], 0)[1]]
+[stBsB, stBsS, stHiB, stLoS] = request.security(syminfo.tickerid, setupTf, f_setup(), lookahead = barmerge.lookahead_on)
+bool setupBull = not useSetup or (not na(stBsB) and stBsB <= setupWin - 1)
+bool setupBear = not useSetup or (not na(stBsS) and stBsS <= setupWin - 1)
+
+// ═══════════════ 3) BOS + OB ═══════════════
+ph = ta.pivothigh(high, pivN, pivN)
+pl = ta.pivotlow(low, pivN, pivN)
+var float lastPH = na
+var float lastPL = na
+var float usedPH = na
+var float usedPL = na
+if not na(ph)
+    lastPH := ph
+if not na(pl)
+    lastPL := pl
+
+var bool  armed = false
+var int   aDir  = 0
+var int   aBar  = 0
+var float oTop  = na
+var float oBot  = na
+var float mvExt = na
+var float tp2Lv = na
+var float eQty  = 0.0
+var float eQ2   = 0.0
+var float eTp2  = na
+var int   eDir  = 0
+var bool  beDone = false
+var int   nArmed = 0
+var int   nEntry = 0
+var int   nSkip  = 0
+
+bool longCtx  = dirL and (not needBias or biasSw == 1) and setupBull and biasSw != -1
+bool shortCtx = dirS and (not needBias or biasSw == -1) and setupBear and biasSw != 1
+
+// -- armement : cassure du dernier petit sommet / creux
+if not armed and flat and kzOK
+    if longCtx and not na(lastPH) and close > lastPH and lastPH != usedPH
+        usedPH := lastPH
+        float obH = na
+        float obL = na
+        for i = 1 to obLook
+            if close[i] < open[i]
+                obH := high[i]
+                obL := low[i]
+                break
+        if not na(obH)
+            armed := true
+            aDir := 1
+            aBar := bar_index
+            oTop := obH
+            oBot := obL
+            mvExt := high
+            tp2Lv := stHiB
+            nArmed += 1
+    else if shortCtx and not na(lastPL) and close < lastPL and lastPL != usedPL
+        usedPL := lastPL
+        float obH = na
+        float obL = na
+        for i = 1 to obLook
+            if close[i] > open[i]
+                obH := high[i]
+                obL := low[i]
+                break
+        if not na(obH)
+            armed := true
+            aDir := -1
+            aBar := bar_index
+            oTop := obH
+            oBot := obL
+            mvExt := low
+            tp2Lv := stLoS
+            nArmed += 1
+
+// -- suivi du setup arme et entree a la touche de l'OB
+if armed and bar_index > aBar
+    mvExt := aDir == 1 ? math.max(mvExt, high) : math.min(mvExt, low)
+    bool broken = aDir == 1 ? close < oBot : close > oTop
+    bool expired = bar_index - aBar > obMaxBars
+    bool touch = aDir == 1 ? low <= oTop : high >= oBot
+    if broken or expired or not flat
+        armed := false
+    else if touch
+        float slPx = aDir == 1 ? oBot - slBuf * atr : oTop + slBuf * atr
+        float dist = math.abs(close - slPx)
+        float tp1px = na
+        float tp2px = na
+        if tpMode == "Pips"
+            tp1px := aDir == 1 ? close + tp1Pips * pipSize : close - tp1Pips * pipSize
+            tp2px := aDir == 1 ? close + tp2Pips * pipSize : close - tp2Pips * pipSize
+        else
+            tp1px := aDir == 1 ? mvExt - tpBuf * atr : mvExt + tpBuf * atr
+            tp2px := aDir == 1 ? tp2Lv - tpBuf * atr : tp2Lv + tpBuf * atr
+        bool tpOk = aDir == 1 ? (tp1px > close + minTp * atr and tp2px > tp1px) : (tp1px < close - minTp * atr and tp2px < tp1px)
+        bool rrOk = tpMode == "Pips" or (dist > 0 and math.abs(tp2px - close) / dist >= minRR2)
+        bool slOk = dist >= minStop * atr and dist <= maxSlPips * pipSize
+        if tpOk and rrOk and slOk
+            float qty = math.floor(riskCash / (dist * syminfo.pointvalue) * 100) / 100
+            float q1 = math.floor(qty * tp1Pct) / 100
+            float q2 = math.round((qty - q1) * 100) / 100
+            if aDir == 1
+                strategy.entry("Long", strategy.long, qty = qty)
+                strategy.exit("TP1", "Long", qty = q1, limit = tp1px, stop = slPx)
+                strategy.exit("TP2", "Long", qty = q2, limit = tp2px, stop = slPx)
+            else
+                strategy.entry("Short", strategy.short, qty = qty)
+                strategy.exit("TP1", "Short", qty = q1, limit = tp1px, stop = slPx)
+                strategy.exit("TP2", "Short", qty = q2, limit = tp2px, stop = slPx)
+            eTp2 := tp2px
+            eQty := qty
+            eQ2 := q2
+            eDir := aDir
+            beDone := false
+            nEntry += 1
+        else
+            nSkip += 1
+        armed := false
+
+// ── apres le TP1 : SL du reste au break-even (+ nettoyage d'un eventuel residu) ──
+if strategy.position_size != 0 and eQty > 0 and math.abs(strategy.position_size) < 0.05 * eQty
+    strategy.close_all(comment = "residu")
+if strategy.position_size == 0
+    beDone := false
+else if not beDone and math.abs(strategy.position_size) < eQty * 0.999
+    beDone := true
+    if eDir == -1
+        strategy.exit("TP2", "Short", qty = eQ2, limit = eTp2, stop = strategy.position_avg_price)
+    else
+        strategy.exit("TP2", "Long", qty = eQ2, limit = eTp2, stop = strategy.position_avg_price)
+
+// ═══════════════ STATISTIQUES : un trade = de l'entree jusqu'au retour a plat (partiels regroupes) ═══════════════
+var float firstClose = close
+var int   nRec    = 0
+var float curP    = 0.0
+var int   curSign = 0
+var bool  curOpen = false
+var int   nT      = 0
+var int   nW      = 0
+var float sumR    = 0.0
+var float sumR2   = 0.0
+var int   nLg     = 0
+var float sumRLg  = 0.0
+var int   nSh     = 0
+var float sumRSh  = 0.0
+var int   nTp1    = 0
+var int   nTp2    = 0
+
+if strategy.closedtrades > nRec
+    for i = nRec to strategy.closedtrades - 1
+        sz = strategy.closedtrades.size(i)
+        p  = sz * (strategy.closedtrades.exit_price(i) - strategy.closedtrades.entry_price(i)) - strategy.closedtrades.commission(i)
+        string xid = strategy.closedtrades.exit_id(i)
+        if xid == "TP1" and p > 0
+            nTp1 += 1
+        if xid == "TP2" and p > 0
+            nTp2 += 1
+        curP += p
+        curSign := sz > 0 ? 1 : -1
+        curOpen := true
+    nRec := strategy.closedtrades
+
+if curOpen and strategy.position_size == 0
+    r = curP / riskCash
+    sumR  += r
+    sumR2 += r * r
+    nT    += 1
+    nW    += curP > 0 ? 1 : 0
+    if curSign > 0
+        nLg    += 1
+        sumRLg += r
+    else
+        nSh    += 1
+        sumRSh += r
+    curP := 0.0
+    curOpen := false
+
+var table tb = table.new(position.top_right, 2, 16, bgcolor = color.new(color.black, 15), border_width = 1)
+if barstate.islast
+    wr   = nT > 0 ? nW / nT * 100 : 0.0
+    exR  = nT > 0 ? sumR / nT : 0.0
+    sd   = nT > 1 ? math.sqrt(math.max((sumR2 - nT * exR * exR) / (nT - 1), 0.0)) : na
+    tst  = (nT > 1 and sd > 0) ? exR / (sd / math.sqrt(nT)) : na
+    exLg = nLg > 0 ? sumRLg / nLg : 0.0
+    exSh = nSh > 0 ? sumRSh / nSh : 0.0
+    pf   = strategy.grossloss > 0 ? strategy.grossprofit / strategy.grossloss : na
+    bh   = (close / firstClose - 1) * 100
+    p1   = nT > 0 ? nTp1 / nT * 100 : 0.0
+    p2   = nT > 0 ? nTp2 / nT * 100 : 0.0
+    verdict = nT < 200 ? "ÉCHANTILLON INSUFFISANT" : (exR > 0 and tst > 2) ? "EDGE PROBABLE" : exR > 0 ? "EDGE NON PROUVÉ" : "PAS D'EDGE"
+    vCol = verdict == "EDGE PROBABLE" ? color.lime : verdict == "PAS D'EDGE" ? color.red : color.orange
+    table.cell(tb, 0, 0, "Trades", text_color = color.white)
+    table.cell(tb, 1, 0, str.tostring(nT), text_color = color.white)
+    table.cell(tb, 0, 1, "Winrate (partiels inclus)", text_color = color.white)
+    table.cell(tb, 1, 1, str.tostring(wr, "#.#") + " %", text_color = color.white)
+    table.cell(tb, 0, 2, "Espérance", text_color = color.white)
+    table.cell(tb, 1, 2, str.tostring(exR, "#.##") + " R", text_color = exR > 0 ? color.lime : color.red)
+    table.cell(tb, 0, 3, "t-stat", text_color = color.white)
+    table.cell(tb, 1, 3, na(tst) ? "-" : str.tostring(tst, "#.##"), text_color = color.white)
+    table.cell(tb, 0, 4, "Profit factor", text_color = color.white)
+    table.cell(tb, 1, 4, na(pf) ? "-" : str.tostring(pf, "#.##"), text_color = color.white)
+    table.cell(tb, 0, 5, "Long", text_color = color.white)
+    table.cell(tb, 1, 5, str.tostring(nLg) + " | " + str.tostring(exLg, "#.##") + " R", text_color = exLg > 0 ? color.lime : color.red)
+    table.cell(tb, 0, 6, "Short", text_color = color.white)
+    table.cell(tb, 1, 6, str.tostring(nSh) + " | " + str.tostring(exSh, "#.##") + " R", text_color = exSh > 0 ? color.lime : color.red)
+    table.cell(tb, 0, 7, "TP1 touché", text_color = color.white)
+    table.cell(tb, 1, 7, str.tostring(p1, "#.#") + " %", text_color = color.white)
+    table.cell(tb, 0, 8, "TP2 touché", text_color = color.white)
+    table.cell(tb, 1, 8, str.tostring(p2, "#.#") + " %", text_color = color.white)
+    table.cell(tb, 0, 9, "Net", text_color = color.white)
+    table.cell(tb, 1, 9, str.tostring(strategy.netprofit, "#.") + " $", text_color = strategy.netprofit > 0 ? color.lime : color.red)
+    table.cell(tb, 0, 10, "Max DD", text_color = color.white)
+    table.cell(tb, 1, 10, str.tostring(strategy.max_drawdown, "#.") + " $ (" + str.tostring(strategy.max_drawdown / riskCash, "#.#") + " R)", text_color = color.white)
+    table.cell(tb, 0, 11, "Buy & hold", text_color = color.white)
+    table.cell(tb, 1, 11, str.tostring(bh, "#.#") + " %", text_color = color.white)
+    table.cell(tb, 0, 12, "BOS+OB armés", text_color = color.white)
+    table.cell(tb, 1, 12, str.tostring(nArmed), text_color = color.white)
+    table.cell(tb, 0, 13, "Entrées | ignorés (TP/RR/SL)", text_color = color.white)
+    table.cell(tb, 1, 13, str.tostring(nEntry) + " | " + str.tostring(nSkip), text_color = color.white)
+    table.cell(tb, 0, 14, "pointvalue | tick", text_color = color.white)
+    table.cell(tb, 1, 14, str.tostring(syminfo.pointvalue) + " | " + str.tostring(syminfo.mintick), text_color = color.white)
+    table.cell(tb, 0, 15, "Verdict", text_color = color.white)
+    table.cell(tb, 1, 15, verdict, text_color = vCol)
