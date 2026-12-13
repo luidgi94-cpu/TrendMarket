@@ -1,0 +1,610 @@
+//@version=6
+strategy("Backtest Methode OTE+OB+POC v4 (top-down 3 UT : sweep PDH/PDL, setup H1, TP structurels)", overlay = true, initial_capital = 10000, pyramiding = 0, margin_long = 1, margin_short = 1, process_orders_on_close = true, slippage = 10, commission_type = strategy.commission.cash_per_contract, commission_value = 0.15, max_bars_back = 5000)
+
+// v2 : la touche de la zone ne suffit plus. Elle ARME un setup ; l'entree n'a lieu que sur confirmation.
+//
+// Confirmations (comptees si elles surviennent dans la fenetre apres la touche, avant que l'OB soit casse) :
+//   - englobante : bougie dont le corps englobe celui de la precedente, dans le sens du trade
+//   - rejet : belle bougie de rejet (grande meche cote zone, cloture du bon cote)
+//   - CHoCH petite UT : changement de caractere sur M1 (et 30 s si option, offre Premium)
+//   - liquidite prise : balayage d'un extreme recent puis cloture de retour
+// Trade EN TENDANCE (tendance HTF dans le sens du trade) : au moins N confirmations parmi les 4 (defaut 1).
+// Trade CONTRE tendance (ou tendance non alignee) : CHoCH petite UT obligatoire + au moins 2 autres confirmations (defaut).
+// Sortie : TP1 = 100 pips (fermeture partielle) puis SL au break-even sur le reste ; TP2 = 200 pips. 1 pip = 0,10 $ sur XAUUSD (a verifier).
+// SL structurel : au-dela de l'OB (ou du plus haut/bas atteint depuis la touche) + buffer.
+// Couts : spread 0,30$ A/R (0,15$/oz par ordre), slippage 10 ticks, marge 1 %. A adapter a ton courtier.
+
+// v3 : filtres issus de la formation (chacun ON/OFF pour l'ablation, tous OFF = comportement v2)
+//   - rejet/doji confirme : le rejet ou le doji ne compte que si la bougie SUIVANTE cloture dans le sens du trade
+//   - RSI H1 : tendance -> RSI du bon cote de 50 ; contre-tendance -> RSI en zone extreme (survente/surachat)
+//   - niveaux : OB a proximite d'un prix rond, du haut/bas de la veille ou de la semaine precedente
+// v4 : methode top-down en 3 unites de temps (tout OFF par defaut = v3)
+//   1) DIRECTION (D) : le prix balaie le PDL puis reclôture au-dessus -> biais achat (sym. PDH -> vente)
+//   2) SETUP (H1) : la bougie H1 precedente est balayee puis rejetee (low < low[1] et close > low[1])
+//   3) ENTREE (M5/M15) : OB apres cassure (logique existante) ; SL derriere l'OB
+//   4) SORTIES structurelles : TP1 sous le plus haut du mouvement, TP2 sous le plus haut de la bougie H1 precedente
+// ═══════════════ INPUTS ═══════════════
+g1 = "Mouvements"
+pivN   = input.int(3, "Pivot : barres de chaque cote", minval = 2, maxval = 10, group = g1)
+k1     = input.float(2.0, "Mouvement M30 minimum (x ATR M30)", minval = 1.0, step = 0.5, group = g1)
+useHTF = input.bool(true, "Inclure aussi les mouvements D", group = g1)
+k4     = input.float(3.0, "Mouvement D minimum (x ATR D)", minval = 1.0, step = 0.5, group = g1)
+oteA   = input.float(0.618, "OTE : bas", group = g1)
+oteB   = input.float(0.786, "OTE : haut", group = g1)
+tol    = input.float(0.10, "Tolerance de confluence (x amplitude)", minval = 0.0, maxval = 0.5, step = 0.05, group = g1)
+
+g2 = "Zone (confluence)"
+confMode = input.string("OB+OTE+POC", "Confluence requise", options = ["OB+OTE+POC", "OB+OTE", "OB seul (référence)"], group = g2)
+obMaxAge = input.int(150, "Age max d'un OB non touche (barres)", minval = 5, group = g2)
+maxW     = input.float(0.0, "Largeur max OB (x ATR ; 0 = sans limite)", minval = 0.0, step = 0.5, group = g2)
+maxScan  = input.int(3000, "Barres max pour le POC (si le mouvement est plus ancien : pas de POC)", minval = 200, maxval = 4900, group = g2)
+
+g3 = "Tendance et filtres"
+trendRef = input.string("D + H4", "Tendance de reference", options = ["D + H4", "H4 seul", "D seul"], group = g3)
+ctMode   = input.string("Tendance + Contre-tendance", "Types de trades", options = ["Tendance + Contre-tendance", "Tendance seulement", "Contre-tendance seulement"], group = g3)
+tradeDir = input.string("Long et Short", "Directions", options = ["Long et Short", "Long seulement", "Short seulement"], group = g3)
+useKZ    = input.bool(false, "Trader seulement en killzone (heure de Paris)", group = g3)
+kzLon    = input.session("0800-1100", "Londres", group = g3)
+kzNY     = input.session("1300-1600", "New York AM", group = g3)
+
+g5 = "Confirmations"
+confWindow   = input.int(12, "Fenetre de confirmation apres la touche (barres)", minval = 1, group = g5)
+engMin       = input.float(0.3, "Englobante : corps min (x ATR)", minval = 0.0, step = 0.1, group = g5)
+rejWick      = input.float(0.6, "Rejet : meche min (fraction de la bougie)", minval = 0.3, maxval = 0.95, step = 0.05, group = g5)
+sweepLen     = input.int(10, "Liquidite prise : extreme sur N barres", minval = 3, group = g5)
+pivLtf       = input.int(2, "CHoCH : pivot (barres de chaque cote)", minval = 1, maxval = 6, group = g5)
+tfChoch1     = input.timeframe("1", "UT du CHoCH (M1)", group = g5)
+use30s       = input.bool(false, "Utiliser aussi le CHoCH 30 secondes (compte Premium)", group = g5)
+tfChoch2     = input.timeframe("30S", "UT du CHoCH 2", group = g5)
+rejMode      = input.string("Immediat", "Rejet / doji", options = ["Immediat", "Confirme par bougie suivante"], group = g5)
+dojiMax      = input.float(0.10, "Doji : corps max (fraction de la bougie)", minval = 0.02, maxval = 0.3, step = 0.02, group = g5)
+useRsi       = input.bool(false, "Filtre RSI H1", group = g5)
+rsiLen       = input.int(21, "RSI : longueur", minval = 2, group = g5)
+rsiTrendMid  = input.float(50, "RSI : tendance, seuil (achat > seuil, vente < seuil)", group = g5)
+rsiOS        = input.float(35, "RSI : contre-tendance, survente (achat <)", group = g5)
+rsiOB        = input.float(65, "RSI : contre-tendance, surachat (vente >)", group = g5)
+useLvl       = input.bool(false, "Exiger un niveau (prix rond / veille / semaine)", group = g5)
+lvlStep      = input.float(10.0, "Prix rond : pas ($) ; 10$ = 100 pips", minval = 1.0, group = g5)
+lvlTol       = input.float(0.3, "Niveau : proximite de l'OB (x ATR)", minval = 0.0, step = 0.1, group = g5)
+obImp        = input.float(0.0, "Qualite OB : deplacement min de la bougie de cassure (x ATR ; 0 = off)", minval = 0.0, step = 0.5, group = g2)
+obSwp        = input.bool(false, "Qualite OB : l'OB a balaye un extreme recent (liquidite)", group = g2)
+obSwpLen     = input.int(10, "Qualite OB : extreme sur N barres", minval = 3, group = g2)
+biasMode     = input.string("EMA D+H4", "Biais de direction", options = ["EMA D+H4", "Sweep PDH/PDL"], group = g3)
+needBias     = input.bool(false, "Sweep : ignorer les trades sans biais (sinon traites comme contre-tendance)", group = g3)
+useH1        = input.bool(false, "Setup H1 : sweep + rejet de la bougie H1 precedente", group = g3)
+h1Win        = input.int(3, "Setup H1 : validite (heures)", minval = 1, maxval = 12, group = g3)
+tpMode       = input.string("Pips", "Take profits", options = ["Pips", "Structurel"], group = g4)
+tpLook       = input.int(30, "Structurel : TP1 = extreme des N dernieres barres", minval = 5, group = g4)
+tpBuf        = input.float(0.1, "Structurel : marge avant l'extreme (x ATR)", step = 0.05, group = g4)
+minTp        = input.float(0.5, "Structurel : TP1 min (x ATR)", step = 0.1, group = g4)
+minConfTrend = input.int(1, "Trade en tendance : confirmations min (sur 4)", minval = 1, maxval = 4, group = g5)
+minOtherCT   = input.int(2, "Contre-tendance : autres confirmations min (en plus du CHoCH)", minval = 0, maxval = 3, group = g5)
+
+g4 = "Risque et sorties"
+riskCash   = input.float(100, "Risque par trade ($)", minval = 1, group = g4)
+slBuf      = input.float(0.2, "Buffer SL (x ATR)", step = 0.05, group = g4)
+minStop    = input.float(0.5, "Stop min (x ATR)", step = 0.1, group = g4)
+pipSize    = input.float(0.1, "Taille d'un pip ($) : XAUUSD = 0,10", step = 0.01, group = g4)
+maxSlPips  = input.float(150, "Stop max (pips) : au-dela on ignore le trade", minval = 10, group = g4)
+tp1Pips    = input.float(100, "TP1 (pips)", minval = 1, group = g4)
+tp2Pips    = input.float(200, "TP2 (pips)", minval = 1, group = g4)
+tp1Pct     = input.float(50, "% de la position fermee au TP1 (puis SL au BE)", minval = 1, maxval = 99, group = g4)
+
+if timeframe.in_seconds() > 1800
+    runtime.error("Utiliser un timeframe <= M30 (M5 ou M15 conseille).")
+
+// ═══════════════ TENDANCE HTF (non-repaint) ═══════════════
+f_trend() =>
+    e20 = ta.ema(close, 20)
+    e50 = ta.ema(close, 50)
+    t = close > e50 and e20 > e50 ? 1 : close < e50 and e20 < e50 ? -1 : 0
+    t[1]
+
+dTrend  = request.security(syminfo.tickerid, "D",   f_trend(), lookahead = barmerge.lookahead_on)
+h4Trend = request.security(syminfo.tickerid, "240", f_trend(), lookahead = barmerge.lookahead_on)
+
+rsiH1 = request.security(syminfo.tickerid, "60", ta.rsi(close, rsiLen)[1], lookahead = barmerge.lookahead_on)
+pdH = request.security(syminfo.tickerid, "D", high[1], lookahead = barmerge.lookahead_on)
+pdL = request.security(syminfo.tickerid, "D", low[1],  lookahead = barmerge.lookahead_on)
+pwH = request.security(syminfo.tickerid, "W", high[1], lookahead = barmerge.lookahead_on)
+pwL = request.security(syminfo.tickerid, "W", low[1],  lookahead = barmerge.lookahead_on)
+
+var bool swL = false
+var bool swH = false
+if ta.change(time("D")) != 0
+    swL := false
+    swH := false
+if not na(pdL) and low < pdL
+    swL := true
+if not na(pdH) and high > pdH
+    swH := true
+bool recL = swL and close > pdL
+bool recH = swH and close < pdH
+int biasSw = recL and not recH ? 1 : recH and not recL ? -1 : 0
+trendBull = biasMode == "Sweep PDH/PDL" ? biasSw == 1 : trendRef == "D + H4" ? (dTrend == 1 and h4Trend == 1) : trendRef == "H4 seul" ? h4Trend == 1 : dTrend == 1
+trendBear = biasMode == "Sweep PDH/PDL" ? biasSw == -1 : trendRef == "D + H4" ? (dTrend == -1 and h4Trend == -1) : trendRef == "H4 seul" ? h4Trend == -1 : dTrend == -1
+
+f_h1() =>
+    bool sb = low < low[1] and close > low[1]
+    bool ss = high > high[1] and close < high[1]
+    [ta.barssince(sb)[1], ta.barssince(ss)[1]]
+[h1BsB, h1BsS] = request.security(syminfo.tickerid, "60", f_h1(), lookahead = barmerge.lookahead_on)
+h1BullOk = not na(h1BsB) and h1BsB <= h1Win - 1
+h1BearOk = not na(h1BsS) and h1BsS <= h1Win - 1
+h1Hi1 = request.security(syminfo.tickerid, "60", high[1], lookahead = barmerge.lookahead_on)
+h1Lo1 = request.security(syminfo.tickerid, "60", low[1],  lookahead = barmerge.lookahead_on)
+
+f_near(float lvl, float lo, float hi, float tolPx) =>
+    not na(lvl) and lvl >= lo - tolPx and lvl <= hi + tolPx
+
+f_lvlOK(float lo, float hi, float a) =>
+    float t = lvlTol * a
+    float r = math.round((lo + hi) / 2 / lvlStep) * lvlStep
+    f_near(r, lo, hi, t) or f_near(pdH, lo, hi, t) or f_near(pdL, lo, hi, t) or f_near(pwH, lo, hi, t) or f_near(pwL, lo, hi, t)
+
+// ═══════════════ PIVOTS CONFIRMES (UT du mouvement) ═══════════════
+f_ev(int n) =>
+    var float phV  = na
+    var int   phT  = na
+    var float phX  = na
+    var int   phXT = na
+    var float plV  = na
+    var int   plT  = na
+    var float plX  = na
+    var int   plXT = na
+    ph = ta.pivothigh(high, n, n)
+    pl = ta.pivotlow(low, n, n)
+    lbLow  = ta.lowestbars(low, n + 1)
+    lbHigh = ta.highestbars(high, n + 1)
+    lowV   = ta.lowest(low, n + 1)
+    lowT   = time[math.abs(lbLow)]
+    highV  = ta.highest(high, n + 1)
+    highT  = time[math.abs(lbHigh)]
+    if not na(ph)
+        phV  := ph
+        phT  := time[n]
+        phX  := lowV
+        phXT := lowT
+    if not na(pl)
+        plV  := pl
+        plT  := time[n]
+        plX  := highV
+        plXT := highT
+    a = ta.atr(14)
+    [phV[1], phT[1], phX[1], phXT[1], plV[1], plT[1], plX[1], plXT[1], a[1]]
+
+[mPhV, mPhT, mPhX, mPhXT, mPlV, mPlT, mPlX, mPlXT, atrM] = request.security(syminfo.tickerid, "30", f_ev(pivN), lookahead = barmerge.lookahead_on)
+[dPhV, dPhT, dPhX, dPhXT, dPlV, dPlT, dPlX, dPlXT, atrD] = request.security(syminfo.tickerid, "D", f_ev(pivN), lookahead = barmerge.lookahead_on)
+
+// ═══════════════ CHoCH PETITE UT : horodatage du dernier CHoCH baissier / haussier ═══════════════
+f_chochT(int len, bool bear) =>
+    var float ubH = na
+    var float ubL = na
+    var int trend = 0
+    var int tBear = 0
+    var int tBull = 0
+    ph = ta.pivothigh(high, len, len)
+    pl = ta.pivotlow(low, len, len)
+    if not na(ph)
+        ubH := ph
+    if not na(pl)
+        ubL := pl
+    if not na(ubH) and close > ubH
+        if trend == -1
+            tBull := time
+        trend := 1
+        ubH := na
+    if not na(ubL) and close < ubL
+        if trend == 1
+            tBear := time
+        trend := -1
+        ubL := na
+    int r = bear ? tBear : tBull
+    r[1]
+
+bearCh1 = request.security(syminfo.tickerid, tfChoch1, f_chochT(pivLtf, true), lookahead = barmerge.lookahead_on)
+bullCh1 = request.security(syminfo.tickerid, tfChoch1, f_chochT(pivLtf, false), lookahead = barmerge.lookahead_on)
+bearCh2 = use30s ? request.security(syminfo.tickerid, tfChoch2, f_chochT(pivLtf, true), lookahead = barmerge.lookahead_on) : na
+bullCh2 = use30s ? request.security(syminfo.tickerid, tfChoch2, f_chochT(pivLtf, false), lookahead = barmerge.lookahead_on) : na
+
+// ═══════════════ ETAT : jambes, OB, setup arme ═══════════════
+var lgS   = array.new_float()
+var lgSt  = array.new_int()
+var lgE   = array.new_float()
+var lgEt  = array.new_int()
+var lgDir = array.new_int()     // -1 jambe baissiere (OB de vente), +1 jambe haussiere (OB d'achat)
+var lgTf  = array.new_int()     // 0 = M30, 1 = D
+
+var obTop  = array.new_float()
+var obBot  = array.new_float()
+var obBar  = array.new_int()
+var obTime = array.new_int()
+var obDir  = array.new_int()
+
+var int lastMph = 0
+var int lastMpl = 0
+var int lastDph = 0
+var int lastDpl = 0
+
+var bool  armed    = false
+var int   aDir     = 0
+var float aLo      = na
+var float aHi      = na
+var int   aBar     = 0
+var int   aTime    = 0
+var float aExtreme = na
+var bool  cfEng    = false
+var bool  cfRej    = false
+var bool  cfSwp    = false
+var bool  cfCho    = false
+
+var float eQty  = 0.0
+var float eQ2   = 0.0
+var float eTp2  = na
+var int   eDir  = 0
+var bool  beDone = false
+
+f_addLeg(array<float> aS, array<int> aSt, array<float> aE, array<int> aEt, array<int> aDir_, array<int> aTf, float s, int st, float e, int et, int dir, int tf) =>
+    array.push(aS, s)
+    array.push(aSt, st)
+    array.push(aE, e)
+    array.push(aEt, et)
+    array.push(aDir_, dir)
+    array.push(aTf, tf)
+    if array.size(aS) > 40
+        array.remove(aS, 0)
+        array.remove(aSt, 0)
+        array.remove(aE, 0)
+        array.remove(aEt, 0)
+        array.remove(aDir_, 0)
+        array.remove(aTf, 0)
+    true
+
+// ═══════════════ POC du profil de volume du mouvement ═══════════════
+f_poc(int t0, int t1, float lo, float hi, int lim) =>
+    float p = na
+    float rng = hi - lo
+    if rng > 0 and time[lim] <= t0
+        vols = array.new_float(40, 0.0)
+        float w = rng / 40
+        for i = 0 to lim
+            if time[i] < t0
+                break
+            if time[i] <= t1
+                int ix = int(math.max(0, math.min(39, math.floor((hlc3[i] - lo) / w))))
+                array.set(vols, ix, array.get(vols, ix) + nz(volume[i]))
+        int best = array.indexof(vols, array.max(vols))
+        p := lo + (best + 0.5) * w
+    p
+
+// ═══════════════ CONFLUENCE d'un OB avec les jambes connues maintenant ═══════════════
+f_conf(int dir, float obLo, float obHi, int obT, float aM, float aD) =>
+    bool anyOv = false
+    bool anyFull = false
+    int lim = math.max(0, math.min(maxScan, bar_index - 1))
+    int n = array.size(lgS)
+    for q = 0 to math.max(0, n - 1)
+        if q < n and array.get(lgDir, q) == dir
+            float s0 = array.get(lgS, q)
+            float e0 = array.get(lgE, q)
+            int st0 = array.get(lgSt, q)
+            int et0 = array.get(lgEt, q)
+            int tf0 = array.get(lgTf, q)
+            float rg = math.abs(s0 - e0)
+            float aRef = tf0 == 0 ? aM : aD
+            float kMin = tf0 == 0 ? k1 : k4
+            int tfs = tf0 == 0 ? 1800 : 86400
+            bool sizeOk = not na(aRef) and rg >= kMin * aRef and (tf0 == 0 or useHTF)
+            bool timeOk = obT >= math.min(st0, et0) - math.round(1.5 * tfs * 1000)
+            if sizeOk and timeOk
+                float oP = dir == -1 ? e0 + oteA * rg : e0 - oteA * rg
+                float oQ = dir == -1 ? e0 + oteB * rg : e0 - oteB * rg
+                float oLo = math.min(oP, oQ)
+                float oHi = math.max(oP, oQ)
+                float tV = tol * rg
+                if obHi >= oLo - tV and obLo <= oHi + tV
+                    anyOv := true
+                    if not anyFull
+                        float pc = f_poc(math.min(st0, et0), math.max(st0, et0), math.min(s0, e0), math.max(s0, e0), lim)
+                        if not na(pc) and pc >= oLo - tV and pc <= oHi + tV
+                            anyFull := true
+    [anyOv, anyFull]
+
+// ═══════════════ KILLZONES ═══════════════
+inKZ = not na(time(timeframe.period, kzLon, "Europe/Paris")) or not na(time(timeframe.period, kzNY, "Europe/Paris"))
+kzOK = not useKZ or inKZ
+
+atr = ta.atr(14)
+dirL = tradeDir != "Short seulement"
+dirS = tradeDir != "Long seulement"
+
+var int nTouch = 0
+var int nConf  = 0
+var int nArmed = 0
+var int nEntry = 0
+
+// ── 1) mise a jour des jambes ──
+int li = array.size(lgS) - 1
+while li >= 0
+    float s0 = array.get(lgS, li)
+    int d0 = array.get(lgDir, li)
+    bool dead = d0 == -1 ? close > s0 : close < s0
+    if dead
+        array.remove(lgS, li)
+        array.remove(lgSt, li)
+        array.remove(lgE, li)
+        array.remove(lgEt, li)
+        array.remove(lgDir, li)
+        array.remove(lgTf, li)
+    else if d0 == -1 and low < array.get(lgE, li)
+        array.set(lgE, li, low)
+        array.set(lgEt, li, time)
+    else if d0 == 1 and high > array.get(lgE, li)
+        array.set(lgE, li, high)
+        array.set(lgEt, li, time)
+    li := li - 1
+
+// ── 2) nouvelles jambes ──
+if not na(mPhT) and mPhT != lastMph
+    lastMph := mPhT
+    f_addLeg(lgS, lgSt, lgE, lgEt, lgDir, lgTf, mPhV, mPhT, mPhX, mPhXT, -1, 0)
+if not na(mPlT) and mPlT != lastMpl
+    lastMpl := mPlT
+    f_addLeg(lgS, lgSt, lgE, lgEt, lgDir, lgTf, mPlV, mPlT, mPlX, mPlXT, 1, 0)
+if useHTF and not na(dPhT) and dPhT != lastDph
+    lastDph := dPhT
+    f_addLeg(lgS, lgSt, lgE, lgEt, lgDir, lgTf, dPhV, dPhT, dPhX, dPhXT, -1, 1)
+if useHTF and not na(dPlT) and dPlT != lastDpl
+    lastDpl := dPlT
+    f_addLeg(lgS, lgSt, lgE, lgEt, lgDir, lgTf, dPlV, dPlT, dPlX, dPlXT, 1, 1)
+
+// ── 3) OB en attente : premiere touche + confluence => on ARME le setup ──
+bool flat = strategy.position_size == 0
+int oi = array.size(obTop) - 1
+while oi >= 0
+    float oT = array.get(obTop, oi)
+    float oB = array.get(obBot, oi)
+    int dr = array.get(obDir, oi)
+    int ob = array.get(obBar, oi)
+    int obTm = array.get(obTime, oi)
+    bool broken = dr == -1 ? close > oT : close < oB
+    bool touched = bar_index > ob and (dr == -1 ? high >= oB : low <= oT)
+    bool drop = broken or bar_index - ob > obMaxAge
+    if touched and not broken
+        drop := true
+        nTouch += 1
+        [ov, full] = f_conf(dr, oB, oT, obTm, atrM, atrD)
+        bool ok = confMode == "OB seul (référence)" ? true : confMode == "OB+OTE" ? ov : full
+        if ok
+            nConf += 1
+            bool allowed = (dr == -1 and dirS) or (dr == 1 and dirL)
+            if allowed and not armed and flat and kzOK and (not useLvl or f_lvlOK(oB, oT, atr)) and (not useH1 or (dr == 1 ? h1BullOk : h1BearOk))
+                armed := true
+                aDir := dr
+                aLo := oB
+                aHi := oT
+                aBar := bar_index
+                aTime := time
+                aExtreme := dr == -1 ? high : low
+                cfEng := false
+                cfRej := false
+                cfSwp := false
+                cfCho := false
+                nArmed += 1
+    if drop
+        array.remove(obTop, oi)
+        array.remove(obBot, oi)
+        array.remove(obBar, oi)
+        array.remove(obTime, oi)
+        array.remove(obDir, oi)
+    oi := oi - 1
+
+// ── 4) confirmations sur la barre courante ──
+float body = math.abs(close - open)
+float rngB = high - low
+float upW = high - math.max(open, close)
+float loW = math.min(open, close) - low
+float hh1 = ta.highest(high, sweepLen)[1]
+float ll1 = ta.lowest(low, sweepLen)[1]
+bool engBear = close < open and close[1] > open[1] and open >= close[1] and close <= open[1] and body >= engMin * atr
+bool engBull = close > open and close[1] < open[1] and open <= close[1] and close >= open[1] and body >= engMin * atr
+bool rejBear = rngB > 0 and upW >= rejWick * rngB and close <= low + 0.5 * rngB
+bool rejBull = rngB > 0 and loW >= rejWick * rngB and close >= high - 0.5 * rngB
+bool swpBear = not na(hh1) and high > hh1 and close < hh1
+bool swpBull = not na(ll1) and low < ll1 and close > ll1
+
+bool dojiB = rngB > 0 and body <= dojiMax * rngB
+bool rejBearC = (rejBear[1] or (dojiB[1] and high[1] > math.max(open[1], close[1]))) and close < open
+bool rejBullC = (rejBull[1] or (dojiB[1] and low[1] < math.min(open[1], close[1]))) and close > open
+bool rejBearU = rejMode == "Immediat" ? rejBear : rejBearC
+bool rejBullU = rejMode == "Immediat" ? rejBull : rejBullC
+
+float swHiTp = ta.highest(high, tpLook)
+float swLoTp = ta.lowest(low, tpLook)
+
+// ── 5) setup arme : accumulation des confirmations, entree quand les regles sont satisfaites ──
+if armed
+    aExtreme := aDir == -1 ? math.max(aExtreme, high) : math.min(aExtreme, low)
+    bool brokenA = aDir == -1 ? close > aHi : close < aLo
+    bool expiredA = bar_index - aBar > confWindow
+    if brokenA or expiredA or not flat
+        armed := false
+    else
+        if aDir == -1
+            cfEng := cfEng or engBear
+            cfRej := cfRej or rejBearU
+            cfSwp := cfSwp or swpBear
+            cfCho := cfCho or (not na(bearCh1) and bearCh1 >= aTime) or (not na(bearCh2) and bearCh2 >= aTime)
+        else
+            cfEng := cfEng or engBull
+            cfRej := cfRej or rejBullU
+            cfSwp := cfSwp or swpBull
+            cfCho := cfCho or (not na(bullCh1) and bullCh1 >= aTime) or (not na(bullCh2) and bullCh2 >= aTime)
+        bool isTrend = aDir == 1 ? trendBull : trendBear
+        int nOther = (cfEng ? 1 : 0) + (cfRej ? 1 : 0) + (cfSwp ? 1 : 0)
+        bool okTrend = nOther + (cfCho ? 1 : 0) >= minConfTrend
+        bool okCT = cfCho and nOther >= minOtherCT
+        bool rsiOk = not useRsi or (isTrend ? (aDir == 1 ? rsiH1 > rsiTrendMid : rsiH1 < rsiTrendMid) : (aDir == 1 ? rsiH1 < rsiOS : rsiH1 > rsiOB))
+        bool biasOk = not (needBias and biasMode == "Sweep PDH/PDL" and biasSw == 0)
+        bool go = rsiOk and biasOk and (isTrend ? (ctMode != "Contre-tendance seulement" and okTrend) : (ctMode != "Tendance seulement" and okCT))
+        if go
+            float slPx = aDir == -1 ? math.max(aHi, aExtreme) + slBuf * atr : math.min(aLo, aExtreme) - slBuf * atr
+            float dist = math.abs(slPx - close)
+            float d1 = tp1Pips * pipSize
+            float d2 = tp2Pips * pipSize
+            float tp1px = aDir == -1 ? close - d1 : close + d1
+            float tp2px = aDir == -1 ? close - d2 : close + d2
+            bool tpOk = true
+            if tpMode == "Structurel"
+                if aDir == 1
+                    tp1px := swHiTp - tpBuf * atr
+                    tp2px := h1Hi1 - tpBuf * atr
+                    tpOk := tp1px > close + minTp * atr and tp2px > tp1px
+                else
+                    tp1px := swLoTp + tpBuf * atr
+                    tp2px := h1Lo1 + tpBuf * atr
+                    tpOk := tp1px < close - minTp * atr and tp2px < tp1px
+            if tpOk and dist >= minStop * atr and dist <= maxSlPips * pipSize and dist > 0
+                float qty = math.floor(riskCash / (dist * syminfo.pointvalue) * 100) / 100
+                float q1 = math.floor(qty * tp1Pct) / 100
+                float q2 = math.round((qty - q1) * 100) / 100
+                if aDir == -1
+                    strategy.entry("Short", strategy.short, qty = qty)
+                    strategy.exit("TP1", "Short", qty = q1, limit = tp1px, stop = slPx)
+                    strategy.exit("TP2", "Short", qty = q2, limit = tp2px, stop = slPx)
+                    eTp2 := tp2px
+                else
+                    strategy.entry("Long", strategy.long, qty = qty)
+                    strategy.exit("TP1", "Long", qty = q1, limit = tp1px, stop = slPx)
+                    strategy.exit("TP2", "Long", qty = q2, limit = tp2px, stop = slPx)
+                    eTp2 := tp2px
+                eQty := qty
+                eQ2 := q2
+                eDir := aDir
+                beDone := false
+                nEntry += 1
+            armed := false
+
+// ── 6) apres le TP1 : SL du reste au break-even ──
+if strategy.position_size != 0 and eQty > 0 and math.abs(strategy.position_size) < 0.05 * eQty
+    strategy.close_all(comment = "residu")
+if strategy.position_size == 0
+    beDone := false
+else if not beDone and math.abs(strategy.position_size) < eQty * 0.999
+    beDone := true
+    if eDir == -1
+        strategy.exit("TP2", "Short", qty = eQ2, limit = eTp2, stop = strategy.position_avg_price)
+    else
+        strategy.exit("TP2", "Long", qty = eQ2, limit = eTp2, stop = strategy.position_avg_price)
+
+// ── 7) nouveaux OB ──
+supplyCand = close[1] > open[1] and close < open and close < low[1]
+demandCand = close[1] < open[1] and close > open and close > high[1]
+widthOk = maxW <= 0 or (high[1] - low[1]) <= maxW * atr
+impOk = obImp <= 0 or math.abs(close - open) >= obImp * atr
+swpOkOb = not obSwp or (supplyCand ? high[1] > ta.highest(high, obSwpLen)[2] : low[1] < ta.lowest(low, obSwpLen)[2])
+if (supplyCand or demandCand) and widthOk and impOk and swpOkOb
+    array.push(obTop, high[1])
+    array.push(obBot, low[1])
+    array.push(obBar, bar_index)
+    array.push(obTime, time[1])
+    array.push(obDir, supplyCand ? -1 : 1)
+    if array.size(obTop) > 60
+        array.remove(obTop, 0)
+        array.remove(obBot, 0)
+        array.remove(obBar, 0)
+        array.remove(obTime, 0)
+        array.remove(obDir, 0)
+
+// ═══════════════ STATISTIQUES : un trade = de l'entree jusqu'au retour a plat (partiels regroupes) ═══════════════
+var float firstClose = close
+var int   nRec    = 0
+var float curP    = 0.0
+var int   curSign = 0
+var bool  curOpen = false
+var int   nT      = 0
+var int   nW      = 0
+var float sumR    = 0.0
+var float sumR2   = 0.0
+var int   nLg     = 0
+var float sumRLg  = 0.0
+var int   nSh     = 0
+var float sumRSh  = 0.0
+var int   nTp1    = 0
+var int   nTp2    = 0
+
+if strategy.closedtrades > nRec
+    for i = nRec to strategy.closedtrades - 1
+        sz = strategy.closedtrades.size(i)
+        p  = sz * (strategy.closedtrades.exit_price(i) - strategy.closedtrades.entry_price(i)) - strategy.closedtrades.commission(i)
+        string xid = strategy.closedtrades.exit_id(i)
+        if xid == "TP1" and p > 0
+            nTp1 += 1
+        if xid == "TP2" and p > 0
+            nTp2 += 1
+        curP += p
+        curSign := sz > 0 ? 1 : -1
+        curOpen := true
+    nRec := strategy.closedtrades
+
+if curOpen and strategy.position_size == 0
+    r = curP / riskCash
+    sumR  += r
+    sumR2 += r * r
+    nT    += 1
+    nW    += curP > 0 ? 1 : 0
+    if curSign > 0
+        nLg    += 1
+        sumRLg += r
+    else
+        nSh    += 1
+        sumRSh += r
+    curP := 0.0
+    curOpen := false
+
+var table tb = table.new(position.top_right, 2, 16, bgcolor = color.new(color.black, 15), border_width = 1)
+if barstate.islast
+    wr   = nT > 0 ? nW / nT * 100 : 0.0
+    exR  = nT > 0 ? sumR / nT : 0.0
+    sd   = nT > 1 ? math.sqrt(math.max((sumR2 - nT * exR * exR) / (nT - 1), 0.0)) : na
+    tst  = (nT > 1 and sd > 0) ? exR / (sd / math.sqrt(nT)) : na
+    exLg = nLg > 0 ? sumRLg / nLg : 0.0
+    exSh = nSh > 0 ? sumRSh / nSh : 0.0
+    pf   = strategy.grossloss > 0 ? strategy.grossprofit / strategy.grossloss : na
+    bh   = (close / firstClose - 1) * 100
+    p1   = nT > 0 ? nTp1 / nT * 100 : 0.0
+    p2   = nT > 0 ? nTp2 / nT * 100 : 0.0
+    verdict = nT < 200 ? "ÉCHANTILLON INSUFFISANT" : (exR > 0 and tst > 2) ? "EDGE PROBABLE" : exR > 0 ? "EDGE NON PROUVÉ" : "PAS D'EDGE"
+    vCol = verdict == "EDGE PROBABLE" ? color.lime : verdict == "PAS D'EDGE" ? color.red : color.orange
+    table.cell(tb, 0, 0, "Trades", text_color = color.white)
+    table.cell(tb, 1, 0, str.tostring(nT), text_color = color.white)
+    table.cell(tb, 0, 1, "Winrate (partiels inclus)", text_color = color.white)
+    table.cell(tb, 1, 1, str.tostring(wr, "#.#") + " %", text_color = color.white)
+    table.cell(tb, 0, 2, "Espérance", text_color = color.white)
+    table.cell(tb, 1, 2, str.tostring(exR, "#.##") + " R", text_color = exR > 0 ? color.lime : color.red)
+    table.cell(tb, 0, 3, "t-stat", text_color = color.white)
+    table.cell(tb, 1, 3, na(tst) ? "-" : str.tostring(tst, "#.##"), text_color = color.white)
+    table.cell(tb, 0, 4, "Profit factor", text_color = color.white)
+    table.cell(tb, 1, 4, na(pf) ? "-" : str.tostring(pf, "#.##"), text_color = color.white)
+    table.cell(tb, 0, 5, "Long", text_color = color.white)
+    table.cell(tb, 1, 5, str.tostring(nLg) + " | " + str.tostring(exLg, "#.##") + " R", text_color = exLg > 0 ? color.lime : color.red)
+    table.cell(tb, 0, 6, "Short", text_color = color.white)
+    table.cell(tb, 1, 6, str.tostring(nSh) + " | " + str.tostring(exSh, "#.##") + " R", text_color = exSh > 0 ? color.lime : color.red)
+    table.cell(tb, 0, 7, "TP1 touché", text_color = color.white)
+    table.cell(tb, 1, 7, str.tostring(p1, "#.#") + " %", text_color = color.white)
+    table.cell(tb, 0, 8, "TP2 touché", text_color = color.white)
+    table.cell(tb, 1, 8, str.tostring(p2, "#.#") + " %", text_color = color.white)
+    table.cell(tb, 0, 9, "Net", text_color = color.white)
+    table.cell(tb, 1, 9, str.tostring(strategy.netprofit, "#.") + " $", text_color = strategy.netprofit > 0 ? color.lime : color.red)
+    table.cell(tb, 0, 10, "Max DD", text_color = color.white)
+    table.cell(tb, 1, 10, str.tostring(strategy.max_drawdown, "#.") + " $ (" + str.tostring(strategy.max_drawdown / riskCash, "#.#") + " R)", text_color = color.white)
+    table.cell(tb, 0, 11, "Buy & hold", text_color = color.white)
+    table.cell(tb, 1, 11, str.tostring(bh, "#.#") + " %", text_color = color.white)
+    table.cell(tb, 0, 12, "OB touchés | confluents", text_color = color.white)
+    table.cell(tb, 1, 12, str.tostring(nTouch) + " | " + str.tostring(nConf), text_color = color.white)
+    table.cell(tb, 0, 13, "Setups armés | entrées", text_color = color.white)
+    table.cell(tb, 1, 13, str.tostring(nArmed) + " | " + str.tostring(nEntry), text_color = color.white)
+    table.cell(tb, 0, 14, "pointvalue | tick", text_color = color.white)
+    table.cell(tb, 1, 14, str.tostring(syminfo.pointvalue) + " | " + str.tostring(syminfo.mintick), text_color = color.white)
+    table.cell(tb, 0, 15, "Verdict", text_color = color.white)
+    table.cell(tb, 1, 15, verdict, text_color = vCol)
