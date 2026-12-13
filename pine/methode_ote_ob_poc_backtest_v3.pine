@@ -61,6 +61,9 @@ rsiOB        = input.float(65, "RSI : contre-tendance, surachat (vente >)", grou
 useLvl       = input.bool(false, "Exiger un niveau (prix rond / veille / semaine)", group = g5)
 lvlStep      = input.float(10.0, "Prix rond : pas ($) ; 10$ = 100 pips", minval = 1.0, group = g5)
 lvlTol       = input.float(0.3, "Niveau : proximite de l'OB (x ATR)", minval = 0.0, step = 0.1, group = g5)
+obImp        = input.float(0.0, "Qualite OB : deplacement min de la bougie de cassure (x ATR ; 0 = off)", minval = 0.0, step = 0.5, group = g2)
+obSwp        = input.bool(false, "Qualite OB : l'OB a balaye un extreme recent (liquidite)", group = g2)
+obSwpLen     = input.int(10, "Qualite OB : extreme sur N barres", minval = 3, group = g2)
 minConfTrend = input.int(1, "Trade en tendance : confirmations min (sur 4)", minval = 1, maxval = 4, group = g5)
 minOtherCT   = input.int(2, "Contre-tendance : autres confirmations min (en plus du CHoCH)", minval = 0, maxval = 3, group = g5)
 
@@ -444,7 +447,9 @@ else if not beDone and math.abs(strategy.position_size) < eQty * 0.999
 supplyCand = close[1] > open[1] and close < open and close < low[1]
 demandCand = close[1] < open[1] and close > open and close > high[1]
 widthOk = maxW <= 0 or (high[1] - low[1]) <= maxW * atr
-if (supplyCand or demandCand) and widthOk
+impOk = obImp <= 0 or math.abs(close - open) >= obImp * atr
+swpOkOb = not obSwp or (supplyCand ? high[1] > ta.highest(high, obSwpLen)[2] : low[1] < ta.lowest(low, obSwpLen)[2])
+if (supplyCand or demandCand) and widthOk and impOk and swpOkOb
     array.push(obTop, high[1])
     array.push(obBot, low[1])
     array.push(obBar, bar_index)
