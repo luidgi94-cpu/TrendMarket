@@ -1,0 +1,253 @@
+//@version=6
+strategy("Backtest OTE-POC-OB XAUUSD v2", overlay = true, initial_capital = 10000, pyramiding = 0, margin_long = 1, margin_short = 1, process_orders_on_close = true, slippage = 10, commission_type = strategy.commission.cash_per_contract, commission_value = 0.15, max_bars_back = 500)
+
+// Corrections vs v1 :
+//  - marge 1% (sinon les ordres sont bloqués avec 10k$ de capital sur l'or)
+//  - entrée à la clôture de la barre signal (SL / TP / taille cohérents avec le prix de fill)
+//  - spread modélisé : 0.15$/oz par ordre = 0.30$ aller-retour (entrée ET sortie, TP limit inclus). Adapter commission_value au spread réel
+//  - slippage 10 ticks sur ordres market/stop (0.10$ si mintick = 0.01, à vérifier sur ton symbole)
+//  - OTE ancrée sur un swing M30 confirmé (pivots), plus sur une plage glissante
+//  - stats long/short séparées, t-stat, verdict exigeant n >= 200, comparaison buy & hold
+//  - TF graphique <= M30 obligatoire (M5 ou M15 conseillés)
+
+// ═══════════════ INPUTS ═══════════════
+grpT = "Tendance"
+trendMode = input.string("D + H4", "Filtre tendance", options = ["D + H4", "H4 seul", "Aucun"], group = grpT)
+tradeDir  = input.string("Long et Short", "Directions", options = ["Long et Short", "Long seulement", "Short seulement"], group = grpT)
+
+grpO = "OTE (swing M30)"
+legPiv  = input.int(3, "Pivot M30 : barres de chaque côté", minval = 1, group = grpO)
+minLeg  = input.float(2.0, "Jambe min (x ATR M30)", step = 0.5, group = grpO)
+fibA    = input.float(0.62, "Fibo OTE début", step = 0.01, group = grpO)
+fibB    = input.float(0.79, "Fibo OTE fin", step = 0.01, group = grpO)
+
+grpV = "Volume Profile (POC)"
+vpLen   = input.int(96, "Lookback POC (bars TF graphique)", minval = 20, maxval = 400, group = grpV)
+vpBins  = input.int(24, "Nb de niveaux", minval = 10, maxval = 60, group = grpV)
+pocTol  = input.float(0.25, "Tolérance POC (x ATR)", step = 0.05, group = grpV)
+
+grpB = "Order Block"
+dispMult = input.float(1.0, "Displacement min (x ATR)", step = 0.1, group = grpB)
+obMaxAge = input.int(35, "Âge max OB (bars)", minval = 5, group = grpB)
+confMode = input.string("OTE ou POC", "Confluence requise", options = ["OTE ou POC", "OTE et POC", "OTE seul", "POC seul", "Aucune"], group = grpB)
+
+grpK = "Killzones (heure de Paris)"
+useKZ   = input.bool(true, "Trader seulement en killzone", group = grpK)
+kzLon   = input.session("0800-1100", "Londres", group = grpK)
+kzNY    = input.session("1300-1600", "New York AM", group = grpK)
+
+grpR = "Risque"
+riskCash = input.float(100, "Risque par trade ($)", minval = 1, group = grpR)
+slBuf    = input.float(0.2, "Buffer SL (x ATR)", step = 0.05, group = grpR)
+minStop  = input.float(0.5, "Stop min (x ATR) : évite les micro-stops dominés par les coûts", step = 0.1, group = grpR)
+rr       = input.float(2.0, "Ratio R:R du TP", step = 0.25, group = grpR)
+
+if timeframe.in_seconds() > 1800
+    runtime.error("Utiliser un timeframe <= M30 (M5 ou M15 conseillé).")
+
+// ═══════════════ TENDANCE HTF (non-repaint) ═══════════════
+f_trend() =>
+    e20 = ta.ema(close, 20)
+    e50 = ta.ema(close, 50)
+    t = close > e50 and e20 > e50 ? 1 : close < e50 and e20 < e50 ? -1 : 0
+    t[1]
+
+dTrend  = request.security(syminfo.tickerid, "D",   f_trend(), lookahead = barmerge.lookahead_on)
+h4Trend = request.security(syminfo.tickerid, "240", f_trend(), lookahead = barmerge.lookahead_on)
+
+trendBull = trendMode == "D + H4" ? (dTrend == 1 and h4Trend == 1) : trendMode == "H4 seul" ? h4Trend == 1 : true
+trendBear = trendMode == "D + H4" ? (dTrend == -1 and h4Trend == -1) : trendMode == "H4 seul" ? h4Trend == -1 : true
+
+// ═══════════════ SWING M30 CONFIRMÉ → ZONE OTE (non-repaint) ═══════════════
+f_swing(int len) =>
+    var float lastH = na
+    var float lastL = na
+    var int   hBar  = na
+    var int   lBar  = na
+    ph = ta.pivothigh(high, len, len)
+    pl = ta.pivotlow(low, len, len)
+    if not na(ph)
+        lastH := ph
+        hBar  := bar_index - len
+    if not na(pl)
+        lastL := pl
+        lBar  := bar_index - len
+    a = ta.atr(14)
+    [lastH[1], lastL[1], hBar[1], lBar[1], a[1]]
+
+[swH, swL, swHBar, swLBar, atr30] = request.security(syminfo.tickerid, "30", f_swing(legPiv), lookahead = barmerge.lookahead_on)
+
+legRange = swH - swL
+legOK    = not na(legRange) and not na(atr30) and legRange > minLeg * atr30
+bullLeg  = legOK and swLBar < swHBar   // bas puis haut : jambe haussière, on attend le repli
+bearLeg  = legOK and swHBar < swLBar   // haut puis bas : jambe baissière, on attend le rebond
+
+oteBullTop = swH - legRange * fibA
+oteBullBot = swH - legRange * fibB
+oteBearBot = swL + legRange * fibA
+oteBearTop = swL + legRange * fibB
+
+// ═══════════════ POC (volume profile approché, volume = ticks) ═══════════════
+f_poc(int len, int bins, float hh, float ll) =>
+    step = (hh - ll) / bins
+    float p = na
+    if step > 0
+        vols = array.new_float(bins, 0.0)
+        for i = 0 to len - 1
+            idx = math.max(0, math.min(int((hlc3[i] - ll) / step), bins - 1))
+            array.set(vols, idx, array.get(vols, idx) + nz(volume[i]))
+        maxIdx = array.indexof(vols, array.max(vols))
+        p := ll + step * (maxIdx + 0.5)
+    p
+
+hhVP = ta.highest(high, vpLen)
+llVP = ta.lowest(low, vpLen)
+var float poc = na
+if timeframe.change("30") and bar_index >= vpLen
+    poc := f_poc(vpLen, vpBins, hhVP, llVP)
+
+// ═══════════════ ORDER BLOCKS ═══════════════
+atr = ta.atr(14)
+
+bullDisp = close > open and (close - open) > dispMult * atr and close > high[1] and close[1] < open[1]
+bearDisp = close < open and (open - close) > dispMult * atr and close < low[1] and close[1] > open[1]
+
+var float bTop = na
+var float bBot = na
+var int   bBar = na
+var bool  bUsed = true
+var float sTop = na
+var float sBot = na
+var int   sBar = na
+var bool  sUsed = true
+
+if bullDisp
+    bTop  := high[1]
+    bBot  := low[1]
+    bBar  := bar_index
+    bUsed := false
+if bearDisp
+    sTop  := high[1]
+    sBot  := low[1]
+    sBar  := bar_index
+    sUsed := false
+
+// Invalidation
+if not bUsed and close < bBot
+    bUsed := true
+if not sUsed and close > sTop
+    sUsed := true
+
+bValid = not bUsed and bar_index > bBar and bar_index - bBar <= obMaxAge
+sValid = not sUsed and bar_index > sBar and bar_index - sBar <= obMaxAge
+
+bTouch = low <= bTop and close > bBot
+sTouch = high >= sBot and close < sTop
+
+// ═══════════════ CONFLUENCE ═══════════════
+bOTE = bullLeg and bBot <= oteBullTop and bTop >= oteBullBot
+sOTE = bearLeg and sBot <= oteBearTop and sTop >= oteBearBot
+bPOC = not na(poc) and poc >= bBot - pocTol * atr and poc <= bTop + pocTol * atr
+sPOC = not na(poc) and poc >= sBot - pocTol * atr and poc <= sTop + pocTol * atr
+
+f_conf(bool ote, bool pc) =>
+    confMode == "OTE ou POC" ? (ote or pc) : confMode == "OTE et POC" ? (ote and pc) : confMode == "OTE seul" ? ote : confMode == "POC seul" ? pc : true
+
+bConf = f_conf(bOTE, bPOC)
+sConf = f_conf(sOTE, sPOC)
+
+// ═══════════════ KILLZONES ═══════════════
+inKZ = not na(time(timeframe.period, kzLon, "Europe/Paris")) or not na(time(timeframe.period, kzNY, "Europe/Paris"))
+kzOK = not useKZ or inKZ
+
+// ═══════════════ EXÉCUTION (fill à la clôture de la barre signal) ═══════════════
+flat = strategy.position_size == 0
+dirL = tradeDir != "Short seulement"
+dirS = tradeDir != "Long seulement"
+
+longCond  = flat and dirL and trendBull and bValid and bTouch and bConf and kzOK
+shortCond = flat and dirS and trendBear and sValid and sTouch and sConf and kzOK
+
+if longCond
+    sl   = bBot - slBuf * atr
+    dist = close - sl
+    if dist >= minStop * atr
+        strategy.entry("Long", strategy.long, qty = riskCash / (dist * syminfo.pointvalue))
+        strategy.exit("Long X", "Long", stop = sl, limit = close + rr * dist)
+    bUsed := true
+else if shortCond
+    sl   = sTop + slBuf * atr
+    dist = sl - close
+    if dist >= minStop * atr
+        strategy.entry("Short", strategy.short, qty = riskCash / (dist * syminfo.pointvalue))
+        strategy.exit("Short X", "Short", stop = sl, limit = close - rr * dist)
+    sUsed := true
+
+// ═══════════════ AFFICHAGE LÉGER ═══════════════
+plot(poc, "POC", color = color.orange, linewidth = 2, style = plot.style_linebr)
+plot(trendBull and bullLeg ? oteBullTop : trendBear and bearLeg ? oteBearBot : na, "OTE 62", color = color.new(color.aqua, 30), style = plot.style_linebr)
+plot(trendBull and bullLeg ? oteBullBot : trendBear and bearLeg ? oteBearTop : na, "OTE 79", color = color.new(color.aqua, 30), style = plot.style_linebr)
+
+// ═══════════════ STATISTIQUES (R net de coûts) ═══════════════
+var float firstClose = close
+var int   nT     = 0
+var int   nW     = 0
+var float sumR   = 0.0
+var float sumR2  = 0.0
+var int   nLg    = 0
+var float sumRLg = 0.0
+var int   nSh    = 0
+var float sumRSh = 0.0
+
+if strategy.closedtrades > nT
+    for i = nT to strategy.closedtrades - 1
+        sz = strategy.closedtrades.size(i)
+        p  = sz * (strategy.closedtrades.exit_price(i) - strategy.closedtrades.entry_price(i)) - strategy.closedtrades.commission(i)
+        r  = p / riskCash
+        sumR  += r
+        sumR2 += r * r
+        nW    += p > 0 ? 1 : 0
+        if sz > 0
+            nLg    += 1
+            sumRLg += r
+        else
+            nSh    += 1
+            sumRSh += r
+    nT := strategy.closedtrades
+
+var table tb = table.new(position.top_right, 2, 13, bgcolor = color.new(color.black, 15), border_width = 1)
+if barstate.islast
+    wr   = nT > 0 ? nW / nT * 100 : 0.0
+    exR  = nT > 0 ? sumR / nT : 0.0
+    sd   = nT > 1 ? math.sqrt(math.max((sumR2 - nT * exR * exR) / (nT - 1), 0.0)) : na
+    tst  = (nT > 1 and sd > 0) ? exR / (sd / math.sqrt(nT)) : na
+    exLg = nLg > 0 ? sumRLg / nLg : 0.0
+    exSh = nSh > 0 ? sumRSh / nSh : 0.0
+    pf   = strategy.grossloss > 0 ? strategy.grossprofit / strategy.grossloss : na
+    bh   = (close / firstClose - 1) * 100
+    verdict = nT < 200 ? "ÉCHANTILLON INSUFFISANT" : (exR > 0 and tst > 2) ? "EDGE PROBABLE" : exR > 0 ? "EDGE NON PROUVÉ" : "PAS D'EDGE"
+    vCol = verdict == "EDGE PROBABLE" ? color.lime : verdict == "PAS D'EDGE" ? color.red : color.orange
+    table.cell(tb, 0, 0, "Trades", text_color = color.white)
+    table.cell(tb, 1, 0, str.tostring(nT), text_color = color.white)
+    table.cell(tb, 0, 1, "Winrate", text_color = color.white)
+    table.cell(tb, 1, 1, str.tostring(wr, "#.#") + " %", text_color = color.white)
+    table.cell(tb, 0, 2, "Espérance", text_color = color.white)
+    table.cell(tb, 1, 2, str.tostring(exR, "#.##") + " R", text_color = exR > 0 ? color.lime : color.red)
+    table.cell(tb, 0, 3, "t-stat", text_color = color.white)
+    table.cell(tb, 1, 3, na(tst) ? "-" : str.tostring(tst, "#.##"), text_color = color.white)
+    table.cell(tb, 0, 4, "Profit factor", text_color = color.white)
+    table.cell(tb, 1, 4, na(pf) ? "-" : str.tostring(pf, "#.##"), text_color = color.white)
+    table.cell(tb, 0, 5, "Long", text_color = color.white)
+    table.cell(tb, 1, 5, str.tostring(nLg) + " | " + str.tostring(exLg, "#.##") + " R", text_color = exLg > 0 ? color.lime : color.red)
+    table.cell(tb, 0, 6, "Short", text_color = color.white)
+    table.cell(tb, 1, 6, str.tostring(nSh) + " | " + str.tostring(exSh, "#.##") + " R", text_color = exSh > 0 ? color.lime : color.red)
+    table.cell(tb, 0, 7, "Net", text_color = color.white)
+    table.cell(tb, 1, 7, str.tostring(strategy.netprofit, "#.") + " $", text_color = strategy.netprofit > 0 ? color.lime : color.red)
+    table.cell(tb, 0, 8, "Max DD", text_color = color.white)
+    table.cell(tb, 1, 8, str.tostring(strategy.max_drawdown, "#.") + " $ (" + str.tostring(strategy.max_drawdown / riskCash, "#.#") + " R)", text_color = color.white)
+    table.cell(tb, 0, 9, "Buy & hold", text_color = color.white)
+    table.cell(tb, 1, 9, str.tostring(bh, "#.#") + " %", text_color = color.white)
+    table.cell(tb, 0, 10, "pointvalue", text_color = color.white)
+    table.cell(tb, 1, 10, str.tostring(syminfo.pointvalue) + " | tick " + str.tostring(syminfo.mintick), text_color = color.white)
+    table.cell(tb, 0, 11, "Verdict", text_color = color.white)
+    table.cell(tb, 1, 11, verdict, text_color = vCol)
