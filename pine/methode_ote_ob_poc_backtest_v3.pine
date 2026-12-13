@@ -413,9 +413,9 @@ if armed
             float d1 = tp1Pips * pipSize
             float d2 = tp2Pips * pipSize
             if dist >= minStop * atr and dist <= maxSlPips * pipSize and dist > 0
-                float qty = riskCash / (dist * syminfo.pointvalue)
-                float q1 = qty * tp1Pct / 100
-                float q2 = qty - q1
+                float qty = math.floor(riskCash / (dist * syminfo.pointvalue) * 100) / 100
+                float q1 = math.floor(qty * tp1Pct) / 100
+                float q2 = math.round((qty - q1) * 100) / 100
                 if aDir == -1
                     strategy.entry("Short", strategy.short, qty = qty)
                     strategy.exit("TP1", "Short", qty = q1, limit = close - d1, stop = slPx)
@@ -434,6 +434,8 @@ if armed
             armed := false
 
 // ── 6) apres le TP1 : SL du reste au break-even ──
+if strategy.position_size != 0 and eQty > 0 and math.abs(strategy.position_size) < 0.05 * eQty
+    strategy.close_all(comment = "residu")
 if strategy.position_size == 0
     beDone := false
 else if not beDone and math.abs(strategy.position_size) < eQty * 0.999
