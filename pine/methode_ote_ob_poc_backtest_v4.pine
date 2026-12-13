@@ -25,6 +25,7 @@ strategy("Backtest Methode OTE+OB+POC v4 (top-down 3 UT : sweep PDH/PDL, setup H
 //   4) SORTIES structurelles : TP1 sous le plus haut du mouvement, TP2 sous le plus haut de la bougie H1 precedente
 // ═══════════════ INPUTS ═══════════════
 g1 = "Mouvements"
+g4 = "Risque et sorties"
 pivN   = input.int(3, "Pivot : barres de chaque cote", minval = 2, maxval = 10, group = g1)
 k1     = input.float(2.0, "Mouvement M30 minimum (x ATR M30)", minval = 1.0, step = 0.5, group = g1)
 useHTF = input.bool(true, "Inclure aussi les mouvements D", group = g1)
@@ -80,7 +81,6 @@ minTp        = input.float(0.5, "Structurel : TP1 min (x ATR)", step = 0.1, grou
 minConfTrend = input.int(1, "Trade en tendance : confirmations min (sur 4)", minval = 1, maxval = 4, group = g5)
 minOtherCT   = input.int(2, "Contre-tendance : autres confirmations min (en plus du CHoCH)", minval = 0, maxval = 3, group = g5)
 
-g4 = "Risque et sorties"
 riskCash   = input.float(100, "Risque par trade ($)", minval = 1, group = g4)
 slBuf      = input.float(0.2, "Buffer SL (x ATR)", step = 0.05, group = g4)
 minStop    = input.float(0.5, "Stop min (x ATR)", step = 0.1, group = g4)
